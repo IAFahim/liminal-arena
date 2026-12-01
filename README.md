@@ -112,10 +112,12 @@ object. The address follows the keys, so a link can open on either.
   **Day** and **Dusk** cross-fade between the two lightings. Drag to orbit, scroll to zoom.
 - The address names the file, a view and a time, so a link can open on one: `#store`, `#dusk`,
   `#lane/dusk`, and `?model=models/liminal/arena_liminal.glb#store` for the dressed file.
-- One thing differs from the file, in the browser only. The 24 point lamps are swapped at load for
+- Two things differ from the file, in the browser only. The 24 point lamps are swapped at load for
   downlights as bright as the lit tiles above them, because a browser cannot light a room by its
-  ceiling the way Cycles does. The model itself is not touched. (With the dressed file, `Markers`
-  is hidden too; the packed file does not carry them.)
+  ceiling the way Cycles does. And under a ceiling every material adds the glow of those tiles: at load
+  the page tables every face of the file that looks down, and a fragment takes the glow when one of them
+  passes over it ([how](#the-light-along-the-foot-of-a-wall)). The model itself is not touched. (With the
+  dressed file, `Markers` is hidden too; the packed file does not carry them.)
 - It needs WebGL 2, and draws only when something has changed.
 - Edges are smoothed in the page's own buffer, four samples to a pixel, and copied to the canvas;
   the canvas itself does not smooth. The pictures are the same to the pixel. The reason is that a
@@ -247,6 +249,49 @@ slab: the ceiling striped. Below, the packed file from the same camera.
   Left alone, three.js casts it from the far side, and a hairline of light shows along each line
   indoors where a ceiling meets a wall.
 
+### The light along the foot of a wall
+
+![A line of light along the foot of a wall, before and after](images/wall_foot_before_after.jpg)
+
+Above, the page as it was published, from the west lane at dusk: the lower 480 rows of the picture
+at full size, a white line where the ramp and the floor meet the wall. Below, the page as it is now,
+from the same camera.
+
+- **The cause is in the page, not the file.** Under a ceiling every material adds the glow of the lit
+  tiles above it, since a browser has no bounce light. To know where the ceilings are, the page read
+  the shadow map of a light hung straight over the arena, a grid of cells 6 cm wide, and read it
+  softened. The glow ran past the edge of every roof, by a few pixels to many at a grazing angle: a
+  line of light along the foot of every wall out of doors, white at dusk, and along every edge where
+  a roofed floor meets the open. Held back by a cell instead, it left a strip of unlit floor along the
+  same edges. No reading of such a map can say where an edge lies.
+- **So a fragment asks the file.** At load `ceilings()` tables every face that looks down, 510 in the
+  packed file, filed by the metre of floor each lies over into three small float textures. In the
+  shader a fragment asks from 10 cm out along its normal (`OFF`) and is lit when one of those faces
+  passes over that point and is higher than it. The light hung over the arena is gone, with its
+  shadow pass.
+- **Three things the asking needed**, each found as a line of its own. The point is worked out
+  `centroid`, from within the fragment's own face: from the pixel's centre, a fragment on the seam
+  between a wall and its ceiling lies past the edge, where nothing is above it, and every such seam
+  is a dark line. A face takes a point up to a millimetre past its edges (`SEAM`), for the error in a
+  point on the seam itself. And no point is asked from lower than 0.3 m (`KNEE`), since a point under
+  the floor stands under every slab.
+- **Measured** in a headless Chromium at 1600 × 857, the page as published against the page as it is
+  now, the page's eight cameras by day and at dusk, nothing in the console. Of the sixteen pictures'
+  21.9 million pixels, 48,151 (0.22 %) differ by more than 10 of 255: 25,729 are darker in the open, the
+  band going, and 19,745 are brighter under a roof, the glow now whole where the page as published
+  gave it in part. The other 2,677 got darker under a roof or brighter in the open, and every one lies
+  on the edge of the lit area, where a pixel covers both sides of the line: 1,921 have 1 to 3 of their
+  4 samples under a ceiling, and each of the other 756 touches a pixel of the other kind. With the glow
+  switched off, in the Lookout, the Walk and the west lane at dusk, 153,098 pixels change and not one of
+  them lacks a roofed sample. The dressed file behaves the same: from four cameras, eight pictures,
+  36,517 pixels differ, and of those darker under a roof or brighter in the open, none lies away from an
+  edge. A frame costs what it did: 1.77 to 2.39 ms in the eight views with the packed file, against
+  1.82 to 2.43 before, and 2.48 to 3.89 with the dressed file, against 2.48 to 3.83
+  ([how](#what-a-frame-asks-of-the-machine)). The lit materials' program asks 10 of the 15 varying
+  vectors, 10 of the 16 texture units and 196 of the 224 fragment uniform vectors that WebGL 2 promises
+  every machine (before: 10, 8 and 198). The tables are 0.75 MB of float textures for the packed file
+  and 1.5 MB for the dressed one, made afresh for each file the page loads and thrown away with it.
+
 ### Edges where a pixel can crack
 
 Merging faces leaves T-junctions: the corner of one face on the edge of another. Each triangle
@@ -291,6 +336,11 @@ of 200 frames each; the packed file was faster in all eight views). The page as 
 measured the same way, takes 4.1 to 6.0 ms for the dressed file: the copy to the canvas costs about
 0.2 ms here. What a weak GPU or a phone should
 feel is the smaller model and the fewer draws, not a faster frame here.
+Measured again the day the glow under a ceiling was changed
+([above](#the-light-along-the-foot-of-a-wall)), the same way and on the same card, the page as it was
+published then against the page as it is now: 1.77 to 2.39 ms a frame in the eight views with the packed
+file (before: 1.82 to 2.43) and 2.48 to 3.89 with the dressed file (before: 2.48 to 3.83). That day
+every number came out about half the table's, so compare the two pages of one day, not two days.
 
 ## Importing it
 
@@ -303,6 +353,9 @@ feel is the smaller model and the fewer draws, not a faster frame here.
   They are design notes, not level geometry: hide the group. `tools/check_arena.py` reads them.
 - `Lights` holds 24 point lights under the lit ceiling tiles. They are optional (no loader has to
   support them); delete the group if you light the level yourself.
+- No light is baked into any file. Neither GLB has a lightmap or a second set of texture coordinates:
+  a room is lit by its lamps and by its lit tiles, which are emissive, and an engine does the rest its
+  own way. The glow the browser page adds under a ceiling lives in `index.html` alone.
 - The water in site B's courtyard is a texture on the flat floor. `arena_liminal.json` gives its
   rectangle as `water`, for an engine's own splash, reflection or slow step.
 
@@ -346,6 +399,16 @@ headless, thirty-two pictures of both files and of the page as first published, 
 canvas: no GL error, and the same as Chromium's to within 1 of 255 outside the page's writing, but
 for the two far aerials (188 and 19 pixels).
 
+The glow under a ceiling, as it is now ([above](#the-light-along-the-foot-of-a-wall)), in the same
+Chromium: sixteen pictures of the page's eight cameras by day and at dusk with the packed file, and
+eight with the dressed file from four cameras, each against the page as published, counted pixel by
+pixel; the glow switched off in three views at dusk; the tables made afresh for each file and thrown
+away with it (Packed → Source → Packed gives back the first picture to the pixel: 510 and 2,683 faces,
+15 and 37 textures, 46 and 324 geometries on the card); the page resting on its frame in eight loads;
+the frame timed on both files; the shaders counted again from the linked programs, 10 of the 15 varying
+vectors, 10 of the 16 texture units and 196 of the 224 fragment uniform vectors; and nothing in the
+console over all of it.
+
 The page as first published was checked besides in Chromium at 1600 × 1000 with a real pointer,
 wheel and window resize, and its shaders were counted: 10 of the 15 varying vectors, 8 of the 16
 texture units and 194 of the 224 fragment uniform vectors that WebGL 2 promises every machine, so
@@ -374,7 +437,9 @@ Not verified: nothing here has been play-tested, and none of the exports has bee
 engine. Timings are straight-line estimates at 5.5 m/s, and the spawns are not tuned to a
 defusal rule (the attackers reach site A about 4.7 s before the defenders, the defenders reach
 site B about 1.5 s first). The browser page was not tried in Safari or on a real phone, and every
-browser that saw this one did so without a pointer. Of the packed export: it keeps its 613 edges
+browser that saw this one did so without a pointer. The glow's new test was seen in a headless Chromium
+on one card's Vulkan path only: not in Firefox, not on the OpenGL path or a software rasteriser, which
+the rest of the page was. Of the packed export: it keeps its 613 edges
 where a pixel can crack, by choice; its frame times are one run on one card; and its first frame
 was looked at in a headless Chromium only.
 

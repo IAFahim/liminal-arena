@@ -260,14 +260,6 @@ const skyLights = SKY.bearings.map((turn) => {
 const bounce = new THREE.HemisphereLight(0x000000, 0xffffff, 0);
 scene.add(bounce);
 
-// A light from straight overhead that shines nothing. Its shadow map is the one thing that tells a room
-// from the open air, a roof, and the arena's materials read it again for themselves (see `roomLight`).
-const roof = new THREE.DirectionalLight(0xffffff, 0);
-roof.position.set(0, 300, 0);
-casts(roof, 2048, 62, 0.1);
-scene.add(roof, roof.target);
-const ROOF = scene.children.filter((o) => o.isDirectionalLight).indexOf(roof);   // where it stands among the directional lights
-
 const camera = new THREE.PerspectiveCamera(50, window.innerWidth / window.innerHeight, 0.3, 12000);
 let wide = 50;   // the field of view across the window's wider side, in degrees
 const upright = (degrees) => camera.aspect >= 1   // the same field, measured up the window
@@ -461,18 +453,131 @@ function spread(from, solids) {
   return THREE.MathUtils.clamp(Math.atan2(0.8 * wall, under), degToRad(12), degToRad(60));
 }
 
-// What the arena is made of, doctored so that each material reads the overhead light's shadow map once
-// more and, wherever a roof is in the way, adds the glow of the lit ceiling above. In Cycles that glow
-// bounces around the room; in a browser it lights nothing, and a room would be black but for its tiles.
+// What the arena is made of, doctored so that, wherever a ceiling passes overhead, each material adds the
+// glow of the lit tiles above it. In Cycles that glow bounces around the room; in a browser it lights
+// nothing, and a room would be black but for its tiles.
+// The page once read this off the shadow map of a light straight overhead, a grid of cells 6 cm wide. Read
+// softened, the glow ran past the edge of every roof: a line of light along the foot of every wall out of
+// doors, white at dusk. Held back a cell, it left a strip of unlit floor along every edge where a roofed
+// floor meets the open. No reading of such a map can say where an edge lies, so a fragment asks the ceilings
+// themselves: `ceilings()` tables every face of the file that looks down, filed by the metre of floor it
+// covers, and a fragment is roofed when one of them passes over the point it asks from, and higher.
+// It asks from `OFF` out along its normal, and from no lower than `KNEE`: a point under the floor stands
+// under every slab. The point is worked out `centroid`, from within the fragment's own face: from the
+// pixel's centre, a fragment on the seam between a wall and its ceiling lies past the edge, where nothing
+// is above it, and every such seam would be a dark line. A face takes a point up to `SEAM` past its edges,
+// for the error in a point worked out on the seam itself.
+const KNEE = 0.3;
+const OFF = 0.1;
+const SEAM = 0.001;   // a millimetre
+const PLAN = [84, 60];   // the arena's floor in bins a metre square, from x = -42 and z = -30
+const roomUniforms = { roomLight, roofCorners: { value: null }, roofFound: { value: null }, roofList: { value: null } };
+
+// Three float textures, read without filtering: the corners of each face, a row of four texels to a face;
+// for each bin of the plan, where its list starts and how many faces are on it; and the lists, two texels to
+// a face: which face, and the square of floor it lies over, so that a fragment outside the square is done
+// with it in two reads.
+function ceilings(model) {
+  const faces = [], boxes = [];
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  model.traverse((part) => {
+    if (!part.isMesh) return;
+    const { position } = part.geometry.attributes, index = part.geometry.index;
+    const corner = (i, v) => v.fromBufferAttribute(position, index ? index.getX(i) : i).applyMatrix4(part.matrixWorld);
+    for (let i = 0; i < (index ? index.count : position.count); i += 3) {
+      corner(i, a); corner(i + 1, b); corner(i + 2, c);
+      // Seen from above, a face turns one way when it looks down and the other when it looks up; upright, not at all.
+      if ((b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z) >= -1e-9) continue;
+      faces.push(a.x, a.y, a.z, b.x, b.y, b.z, c.x, c.y, c.z);
+    }
+  });
+  const [wide, deep] = PLAN, west = -wide / 2, north = -deep / 2;
+  const bins = Array.from({ length: wide * deep }, () => []);
+  for (let f = 0; f * 9 < faces.length; f++) {
+    const xs = [0, 3, 6].map((k) => faces[f * 9 + k]), zs = [0, 3, 6].map((k) => faces[f * 9 + k + 2]);
+    boxes.push([Math.min(...xs), Math.min(...zs), Math.max(...xs), Math.max(...zs)]);
+    for (let x = Math.max(0, Math.floor(boxes[f][0] - west - SEAM)); x <= Math.min(wide - 1, Math.floor(boxes[f][2] - west + SEAM)); x++)
+      for (let z = Math.max(0, Math.floor(boxes[f][1] - north - SEAM)); z <= Math.min(deep - 1, Math.floor(boxes[f][3] - north + SEAM)); z++)
+        bins[z * wide + x].push(f);
+  }
+  const count = faces.length / 9;
+  const corners = new Float32Array(count * 16), found = new Float32Array(wide * deep * 4);
+  const rows = Math.max(1, Math.ceil(2 * bins.reduce((n, bin) => n + bin.length, 0) / 1024));
+  const list = new Float32Array(rows * 1024 * 4);
+  faces.forEach((value, i) => { corners[(i / 9 | 0) * 16 + ((i % 9) / 3 | 0) * 4 + i % 3] = value; });
+  // The fourth texel of a face: the millimetre past each of its edges as a share of the face's height over
+  // that edge, so that it is a millimetre on a face of any size. `u` is zero on the edge from a to c, `v` on
+  // the edge from a to b, and `u + v` is one on the edge from b to c.
+  for (let f = 0; f < count; f++) {
+    const [a, b, c] = [0, 3, 6].map((k) => faces.slice(f * 9 + k, f * 9 + k + 3));
+    const side = (p, q) => Math.hypot(q[0] - p[0], q[2] - p[2]);
+    const area = Math.abs((b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]));
+    if (area > 1e-9) corners.set([side(c, a), side(a, b), side(b, c)].map((s) => SEAM * s / area), f * 16 + 12);
+  }
+  let at = 0;
+  bins.forEach((bin, k) => {
+    found.set([at, bin.length], k * 4);
+    for (const f of bin) {
+      list.set([f, ...boxes[f]], at * 4);
+      at += 2;
+    }
+  });
+  const table = (data, width, height) => {
+    const t = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.FloatType);
+    t.needsUpdate = true;
+    return t;
+  };
+  return {
+    roofCorners: { value: table(corners, 4, count) },
+    roofFound: { value: table(found, wide, deep) },
+    roofList: { value: table(list, 1024, rows) },
+  };
+}
+const FROM = `
+#if defined( USE_SHADOWMAP )
+vRoofAt = worldPosition.xyz + shadowWorldNormal * ${OFF};
+vRoofAt.y = max( vRoofAt.y, ${KNEE} );
+#endif`;
+const ASK = `
+uniform vec3 roomLight;
+uniform sampler2D roofCorners;
+uniform sampler2D roofFound;
+uniform sampler2D roofList;
+centroid varying vec3 vRoofAt;
+// Is a face that looks down over this point, and higher than it? A face takes a point up to a millimetre
+// past each of its edges, and must be above the point: a fragment on a slab's own underside asks from below it.
+bool underRoof( vec3 p ) {
+  ivec2 bin = ivec2( floor( p.xz - vec2( ${-PLAN[0] / 2}, ${-PLAN[1] / 2} ) ) );   // less the plan's west and north
+  if ( any( lessThan( bin, ivec2( 0 ) ) ) || any( greaterThan( bin, ivec2( ${PLAN[0] - 1}, ${PLAN[1] - 1} ) ) ) ) return false;
+  vec2 found = texelFetch( roofFound, bin, 0 ).rg;
+  for ( int k = 0; k < int( found.y ); k++ ) {
+    int at = int( found.x ) + k * 2;
+    vec4 head = texelFetch( roofList, ivec2( at & 1023, at >> 10 ), 0 );
+    if ( p.x < head.y - ${SEAM} || p.x > head.w + ${SEAM} || p.z < head.z - ${SEAM} || p.z > texelFetch( roofList, ivec2( ( at + 1 ) & 1023, ( at + 1 ) >> 10 ), 0 ).r + ${SEAM} ) continue;
+    int f = int( head.x );
+    vec3 a = texelFetch( roofCorners, ivec2( 0, f ), 0 ).xyz;
+    vec3 b = texelFetch( roofCorners, ivec2( 1, f ), 0 ).xyz;
+    vec3 c = texelFetch( roofCorners, ivec2( 2, f ), 0 ).xyz;
+    vec3 seam = texelFetch( roofCorners, ivec2( 3, f ), 0 ).xyz;
+    vec2 ab = b.xz - a.xz, ac = c.xz - a.xz, ap = p.xz - a.xz;
+    float det = ab.x * ac.y - ab.y * ac.x;
+    if ( abs( det ) < 1e-9 ) continue;
+    float u = ( ap.x * ac.y - ap.y * ac.x ) / det, v = ( ab.x * ap.y - ab.y * ap.x ) / det;
+    if ( u >= -seam.x && v >= -seam.y && u + v <= 1.0 + seam.z && a.y + u * ( b.y - a.y ) + v * ( c.y - a.y ) > p.y + 1e-4 ) return true;
+  }
+  return false;
+}`;
 const GLOW = `
-#if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > ${ROOF}
-reflectedLight.indirectDiffuse += roomLight * ( 1.0 - getShadow( directionalShadowMap[ ${ROOF} ], directionalLightShadows[ ${ROOF} ].shadowMapSize, 1.0, directionalLightShadows[ ${ROOF} ].shadowBias, directionalLightShadows[ ${ROOF} ].shadowRadius, vDirectionalShadowCoord[ ${ROOF} ] ) ) * BRDF_Lambert( material.diffuseColor );
+#if defined( USE_SHADOWMAP )
+reflectedLight.indirectDiffuse += roomLight * ( underRoof( vRoofAt ) ? 1.0 : 0.0 ) * BRDF_Lambert( material.diffuseColor );
 #endif`;
 const lit = (m) => {
   m.onBeforeCompile = (shader) => {
-    shader.uniforms.roomLight = roomLight;
+    Object.assign(shader.uniforms, roomUniforms);
+    shader.vertexShader = ('centroid varying vec3 vRoofAt;\n' + shader.vertexShader)
+      .replace('#include <shadowmap_vertex>', '#include <shadowmap_vertex>\n' + FROM);
     shader.fragmentShader = shader.fragmentShader
-      .replace('#include <lights_pars_begin>', '#include <lights_pars_begin>\nuniform vec3 roomLight;')
+      .replace('#include <lights_pars_begin>', '#include <lights_pars_begin>\n' + ASK)
       .replace('#include <lights_fragment_end>', '#include <lights_fragment_end>\n' + GLOW);
   };
   m.customProgramCacheKey = () => 'room';
@@ -529,6 +634,8 @@ function show(url) {
         if (m.emissiveIntensity > 1 && !m.emissiveMap) pads.add(m);
       }
     });
+    for (const name of ['roofCorners', 'roofFound', 'roofList']) roomUniforms[name].value?.dispose();   // the last file's tables
+    Object.assign(roomUniforms, ceilings(model));
     for (const m of materials) lit(m);
     // Cycles, which made the README's pictures, has every lit ceiling tile light its room. A browser has
     // no such thing, so each of the file's point lamps gives way, where it stands, to a downlight as bright
